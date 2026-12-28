@@ -3,7 +3,8 @@
 import Foundation
 import RunnerCore
 
-// runnersim [wpx|cwt|sst] [pileup|single|competition] [minutes] [seed] [file.wav]
+// runnersim [contest] [pileup|single|competition] [minutes] [seed] [file.wav] [call]
+// The contest is wpx, or one of the names in ContestKind, such as sweepstakes.
 let arguments = Array(CommandLine.arguments.dropFirst())
 func argument(_ index: Int, _ standard: String) -> String { arguments.indices.contains(index) ? arguments[index] : standard }
 func fail(_ text: String) -> Never {
@@ -12,11 +13,13 @@ func fail(_ text: String) -> Never {
 }
 
 var settings = RunnerSettings()
-guard let contest = ["wpx": ContestKind.cqWpx, "cwt": .cwt, "sst": .sst][argument(0, "wpx")],
+let name = argument(0, "wpx").lowercased()
+guard let contest = name == "wpx" ? .cqWpx : ContestKind.allCases.first(where: { $0.rawValue.lowercased() == name }),
       let mode = ["pileup": RunMode.pileUp, "single": .single, "competition": .competition][argument(1, "pileup")],
       let minutes = Int(argument(2, "5")), minutes > 0, let seed = UInt64(argument(3, "1"))
-else { fail("usage: runnersim [wpx|cwt|sst] [pileup|single|competition] [minutes] [seed] [file.wav]") }
+else { fail("usage: runnersim [\(ContestKind.allCases.map(\.rawValue).joined(separator: "|"))] [pileup|single|competition] [minutes] [seed] [file.wav] [call]") }
 settings.contest = contest
+settings.call = argument(5, settings.call)
 settings.runMode = mode
 settings.duration = minutes
 settings.competitionDuration = minutes
@@ -29,7 +32,7 @@ let data = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
 let session = Session(data: ContestData(folder: data))
 let robot = AutomaticOperator(session: session, mistakes: 0.05, seed: seed)
 do {
-    try session.start(settings, recordingTo: arguments.count > 4 ? URL(fileURLWithPath: arguments[4]) : nil, seed: seed)
+    try session.start(settings, recordingTo: !argument(4, "").isEmpty ? URL(fileURLWithPath: arguments[4]) : nil, seed: seed)
 } catch { fail(error.localizedDescription) }
 
 let began = Date()

@@ -42,11 +42,13 @@ struct SettingsView: View {
                     }
                 }
             } header: {
-                Text("Serial numbers in the WPX")
+                Text("Serial numbers")
             } footer: {
-                Text("A change is used from the next run.").font(.caption).foregroundStyle(.secondary)
+                Text("For the WPX, HST, ARRL 10 Metre and Sweepstakes. A change is used from the next run.").font(.caption).foregroundStyle(.secondary)
             }
             Section("Operating") {
+                Toggle("Fill in the check and section in the Sweepstakes, half the time", isOn: $model.settings.fillsCheckAndSection)
+                    .help("From the call history, as a logging program would. Listen: one in ten is out of date.")
                 Picker("Send your call", selection: $model.settings.stationIDRate) {
                     Text("only in a CQ").tag(0)
                     Text("after every contact").tag(1)

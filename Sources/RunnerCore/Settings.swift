@@ -4,46 +4,59 @@
 import Foundation
 
 public enum ContestKind: String, CaseIterable, Codable, Identifiable, Sendable {
-    case cqWpx, cwt, sst
+    case cqWpx, cqWw, cwt, sst, arrlDx, arrl10, fieldDay, sweepstakes, naqp, iaru, allJa, acag, hst
 
     public var id: Self { self }
 
     public var name: String {
         switch self {
         case .cqWpx: "CQ WPX"
+        case .cqWw: "CQ WW"
         case .cwt: "CWops CWT"
         case .sst: "K1USN SST"
+        case .arrlDx: "ARRL DX"
+        case .arrl10: "ARRL 10 Metre"
+        case .fieldDay: "ARRL Field Day"
+        case .sweepstakes: "ARRL Sweepstakes"
+        case .naqp: "NCJ NAQP"
+        case .iaru: "IARU HF"
+        case .allJa: "JARL ALL JA"
+        case .acag: "JARL ACAG"
+        case .hst: "HST"
         }
     }
 
-    /// What the operator sends until they change it.
-    public var defaultExchange: String {
+    var sendsName: Bool { [.cwt, .sst, .naqp].contains(self) }
+    /// Starts with a signal report, which is nearly always 599.
+    public var sendsReport: Bool { !sendsName && self != .fieldDay && self != .sweepstakes }
+    /// Has a fixed kind of run, whose score is kept.
+    public var hasCompetition: Bool { self == .cqWpx || self == .hst }
+    /// The whole exchange is typed into one field, in any order.
+    public var hasOneField: Bool { self == .sweepstakes }
+    /// Its score is only a total.
+    public var hasMultipliers: Bool { self != .hst }
+
+    public var exchange1Title: String {
         switch self {
-        case .cqWpx: "5NN #"
-        case .cwt: "DAVID 123"
-        case .sst: "BRUCE MA"
+        case .cwt, .sst, .naqp: "Name"
+        case .fieldDay: "Class"
+        case .sweepstakes: "Nr Prec"
+        default: "RST"
         }
     }
 
-    /// What the exchange should look like, for error messages.
-    public var exchangeHelp: String {
+    public func exchange2Title(sendsPower: Bool) -> String {
         switch self {
-        case .cqWpx: "RST and serial number, such as 5NN # or 5NN 123"
-        case .cwt: "name and CWops number, state or country, such as DAVID 123"
-        case .sst: "name and state, province or DX, such as BRUCE MA"
-        }
-    }
-
-    /// Name first (CWT, SST), or a signal report.
-    var sendsName: Bool { self != .cqWpx }
-    var sendsSerial: Bool { self == .cqWpx }
-
-    public var exchange1Title: String { sendsName ? "Name" : "RST" }
-    public var exchange2Title: String {
-        switch self {
-        case .cqWpx: "Nr."
-        case .cwt: "Exch"
+        case .cqWpx, .hst: "Nr."
+        case .cwt, .arrl10: "Exch"
         case .sst: "State/Prov/DX"
+        case .cqWw: "CQ Zone"
+        case .arrlDx: sendsPower ? "Power" : "State/Prov"
+        case .fieldDay: "Section"
+        case .sweepstakes: "Nr Prec CK Sect"
+        case .naqp: "State"
+        case .iaru: "Zone/Soc"
+        case .allJa, .acag: "Number"
         }
     }
 }
@@ -51,11 +64,11 @@ public enum ContestKind: String, CaseIterable, Codable, Identifiable, Sendable {
 public enum RunMode: String, CaseIterable, Codable, Sendable {
     case pileUp, single, competition
 
-    public var name: String {
+    public func name(in contest: ContestKind) -> String {
         switch self {
         case .pileUp: "Pile-Up"
         case .single: "Single Calls"
-        case .competition: "WPX Competition"
+        case .competition: contest == .hst ? "HST Competition" : "WPX Competition"
         }
     }
 }
@@ -106,6 +119,9 @@ public struct RunnerSettings: Codable, Equatable, Sendable {
 
     /// Character speed in the SST, when the overall speed is slower.
     public var farnsworthCharacterSpeed = 25
+    /// In the Sweepstakes, half the time, the check and section come from the call history, as they would in a
+    /// logging program. They are sometimes out of date.
+    public var fillsCheckAndSection = true
     /// Sign after this many contacts without a CQ; 0 for never.
     public var stationIDRate = 3
     public var ritStep = 50
@@ -115,9 +131,34 @@ public struct RunnerSettings: Codable, Equatable, Sendable {
 
     public init() {}
 
-    public var exchange: String {
-        get { exchanges[contest.rawValue] ?? contest.defaultExchange }
+    /// What the operator chose to send in this contest, if they have.
+    public var exchange: String? {
+        get { exchanges[contest.rawValue] }
         set { exchanges[contest.rawValue] = newValue }
+    }
+
+    public var isHST: Bool { contest == .hst && runMode == .competition }
+
+    /// As they are used: a competition has its own conditions and length.
+    public var applied: RunnerSettings {
+        var settings = self
+        if !contest.hasCompetition && runMode == .competition { settings.runMode = .pileUp }
+        guard settings.runMode == .competition else { return settings }
+        // The WPX has everything switched on, and the HST nothing.
+        let isWPX = contest == .cqWpx
+        settings.qrn = isWPX
+        settings.qrm = isWPX
+        settings.qsb = isWPX
+        settings.flutter = isWPX
+        settings.lids = isWPX
+        settings.duration = competitionDuration
+        if !isWPX {
+            settings.activity = 4
+            settings.bandwidth = 600
+            settings.serialNumbers = .start
+            settings.exchange = nil
+        }
+        return settings
     }
 
     /// Settings saved by an older version may lack newer ones: those keep their defaults.
@@ -158,19 +199,54 @@ extension Character {
 struct SentExchange: Equatable {
     var first: String
     var second: String
+    /// The number to start from, or nil for "#".
+    var serial: Int?
 
-    init?(_ text: String, contest: ContestKind) {
-        let parts = text.uppercased().split(separator: " ").map(String.init)
+    init(first: String, second: String, serial: Int?) {
+        self.first = first
+        self.second = second
+        self.serial = serial
+    }
+
+    init?(_ text: String, format: ExchangeFormat) {
+        let text = text.uppercased().trimmingCharacters(in: .whitespaces)
+        if format.second == .checkAndSection {
+            guard Self.matches(text, "([0-9]{1,4}|#)? *[QABUMS] +[0-9]{2} *[A-Z]{2,3}"),
+                  let letter = text.firstIndex(where: \.isASCIILetter) else { return nil }
+            let number = text[..<letter]
+            let rest = text[text.index(after: letter)...].filter { $0 != " " }
+            serial = Int(number.filter(\.isASCIIDigit))
+            // "123A" is sent without a space, "123 A" with one.
+            first = (number.isEmpty || number.hasSuffix(" ") ? " " : "") + String(text[letter])
+            second = rest.prefix(2) + " " + rest.dropFirst(2)
+            return
+        }
+
+        let parts = text.split(separator: " ").map(String.init)
         guard (1...2).contains(parts.count) else { return nil }
         first = parts[0]
         second = parts.count > 1 ? parts[1] : ""
-        if contest.sendsName {
-            guard first.allSatisfy(\.isASCIILetter),
-                  !second.isEmpty, second.allSatisfy({ $0.isASCIILetter || $0.isASCIIDigit }) else { return nil }
-        } else {
-            guard Self.matches(first, "[1-5E][1-9N][1-9N]"),
-                  Self.matches(second, "[0-9OTN]{1,5}|#") else { return nil }
+        let firstRule = switch format.first {
+        case .report: "[1-5E][1-9N][1-9N]"
+        case .name: "[A-Z]+"
+        case .fieldDayClass: "[1-9][0-9]*[A-F]"
+        case .numberAndPrecedence: ""
         }
+        let secondRule = switch format.second {
+        case .serial: "[0-9OTN]{1,5}|#"
+        case .member, .stateOrDX, .zoneOrSociety: "[0-9A-Z]+"
+        case .section, .stateOrMexico: "[A-Z]{2,3}"
+        case .state: "[A-Z]{2}"
+        case .power: "[0-9AOTN]+|KW?"
+        case .cqZone: "[0-9OANT]{1,2}"
+        case .prefecture, .city: "[0-9AOTN]+[LMHP]"
+        case .place: "[0-9A-Z/]+"
+        case .nothing: "[0-9A-Z/]*"
+        case .region: "[123]"
+        case .checkAndSection: ""
+        }
+        guard Self.matches(first, firstRule), Self.matches(second, secondRule) else { return nil }
+        if format.second == .serial { serial = Int(ExchangeFormat.uncut(second)) }
     }
 
     private static func matches(_ text: String, _ pattern: String) -> Bool {
@@ -178,10 +254,4 @@ struct SentExchange: Equatable {
     }
 
     var rst: Int { Int(first.replacingOccurrences(of: "E", with: "5").replacingOccurrences(of: "N", with: "9")) ?? 599 }
-
-    /// The number to start from, or nil for "#".
-    var serial: Int? {
-        Int(second.replacingOccurrences(of: "T", with: "0").replacingOccurrences(of: "O", with: "0")
-            .replacingOccurrences(of: "N", with: "9"))
-    }
 }

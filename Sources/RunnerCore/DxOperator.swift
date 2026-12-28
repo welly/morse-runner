@@ -61,17 +61,22 @@ final class DxOperator {
 
     // MARK: Timing
 
+    private var isHST: Bool { contest.settings.isHST }
+
     func sendDelay() -> Int {
-        state == .needPreviousEnd ? Station.never : Audio.blocks(seconds: 0.1 + 0.5 * random.unit())
+        if state == .needPreviousEnd { return Station.never }
+        if isHST { return Audio.blocks(seconds: 0.05 + 0.5 * random.unit() * 10 / Double(contest.settings.wpm)) }
+        return Audio.blocks(seconds: 0.1 + 0.5 * random.unit())
     }
 
     func replyTimeout() -> Int {
-        let blocks = Double(Audio.blocks(seconds: Double(6 - skill)))
+        let blocks = Double(Audio.blocks(seconds: isHST ? 60 / Double(contest.settings.wpm) : Double(6 - skill)))
         return pascalRound(random.gaussian(mean: blocks, limit: blocks / 2))
     }
 
     func pickSpeed() -> (overall: Int, character: Int) {
         let settings = contest.settings
+        if isHST { return (settings.wpm, settings.wpm) }
         let slower = settings.wpm < 15 ? min(settings.slowerBy, 4) : settings.slowerBy
         let speed = pascalRound(Double(settings.wpm - slower) + Double(slower + settings.fasterBy) * random.unit())
         return (speed, contest.keyer.farnsworth ? max(speed, settings.farnsworthCharacterSpeed) : speed)
@@ -126,7 +131,7 @@ final class DxOperator {
             if ![.needCall, .needCallNr, .needEnd].contains(new) { onSlowDown?(nil) }
         }
         patience = new == .needQso ? 3 + pascalRound(random.rayleigh(mean: 3)) : Self.fullPatience
-        repeats = new == .needQso && contest.mode != .single && random.chance(0.1) ? 2 : 1
+        repeats = new == .needQso && contest.mode != .single && !isHST && random.chance(0.1) ? 2 : 1
         if new == .needQso { sentCorrectionAndExchange = false }
         if new == .needNr { requests = 0 }
     }
@@ -239,7 +244,7 @@ final class DxOperator {
         }
 
         if messages.contains(.nr) {
-            let copied = { self.random.chance(0.9) || self.contest.mode == .single }
+            let copied = { self.random.chance(0.9) || self.contest.mode == .single || self.isHST }
             switch state {
             case .needQso: state = .needPreviousEnd
             case .needNr: if copied() { setState(.needEnd) } else { gainPatience() }
@@ -290,8 +295,11 @@ final class DxOperator {
             requests += 1
             return (requests - 1) % 3 == 0 || random.chance(0.2) ? .nrQuestion : .again
         case .needCall:
+            if isHST { return .deMyCallNr1 }
+            if contest.kind == .sweepstakes { return habit < 1 / 3 ? .deMyCallNr1 : .myCallNr1 }
             return [.deMyCallNr1, .deMyCallNr2, .myCallNr1, .myCallNr1, .myCallNr2, .myCall][Int(habit * 6)]
         case .needCallNr:
+            if isHST { return .deMyCall1 }
             switch Int(habit * 6) {
             case 0: return .deMyCall1
             case 1: return .deMyCall2
@@ -307,7 +315,7 @@ final class DxOperator {
             }
         case .needEnd:
             if patience < Self.fullPatience - 1 { return .nr }
-            return random.chance(0.9) ? .rNr : .rNr2
+            return isHST || contest.kind == .sweepstakes || random.chance(0.9) ? .rNr : .rNr2
         }
     }
 }

@@ -29,7 +29,7 @@ private struct LogTable: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        let contest = model.shownContest
+        let contest = model.logContest
         ScrollViewReader { proxy in
             Table(model.log.contacts) {
                 TableColumn("Time") { Text(clockText(Int($0.time))).foregroundStyle(.secondary) }
@@ -37,11 +37,13 @@ private struct LogTable: View {
                 TableColumn("Call") { mark($0.call, $0.callIsWrong || $0.isNotInLog) }
                     .width(min: 90, ideal: 110)
                 TableColumn(contest.exchange1Title) { mark($0.exchange1, $0.exchange1IsWrong) }
-                    .width(min: 44, ideal: contest == .cqWpx ? 50 : 90)
-                TableColumn(contest == .sst ? "State" : contest.exchange2Title) { mark($0.exchange2, $0.exchange2IsWrong) }
+                    .width(min: 44, ideal: contest.sendsReport ? 50 : contest == .fieldDay ? 60 : 90)
+                TableColumn(exchange2Title(contest)) { mark($0.exchange2, $0.exchange2IsWrong) }
                     .width(min: 50, ideal: 70)
                 TableColumn("Corrections") { Text($0.corrections).foregroundStyle(.red) }
                     .width(min: 90, ideal: 130)
+                TableColumn("Pts") { Text("\($0.points)").foregroundStyle(.secondary) }
+                    .width(min: 28, ideal: 32, max: 50)
                 TableColumn("WPM") { Text($0.speed).foregroundStyle(.secondary) }
                     .width(min: 40, ideal: 50, max: 70)
             }
@@ -60,9 +62,22 @@ private struct LogTable: View {
         }
     }
 
+    private func exchange2Title(_ contest: ContestKind) -> String {
+        switch contest {
+        case .sst: return "State"
+        case .sweepstakes: return "CK Sect"
+        default:
+            var settings = model.settings
+            settings.contest = contest
+            return model.session.exchange2Title(settings)
+        }
+    }
+
     private var emptyText: String {
-        if !model.isRunning { return "Press Run, then Enter to call CQ." }
-        return model.settings.runMode == .single ? "Type the call you hear, then press Enter."
+        // In these the callers come by themselves.
+        let needsNoCQ = model.settings.runMode == .single || model.settings.isHST
+        if !model.isRunning { return needsNoCQ ? "Press Run, then type the call you hear." : "Press Run, then Enter to call CQ." }
+        return needsNoCQ ? "Type the call you hear, then press Enter."
             : "Press Enter to call CQ. Type a call you hear, then press Enter again."
     }
 
@@ -81,14 +96,17 @@ private struct EntryPanel: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
-        // The fields follow the contest chosen, even between runs.
-        let contest = model.isRunning ? model.shownContest : model.settings.contest
+        let contest = model.settings.contest
         VStack(spacing: 12) {
             HStack(alignment: .bottom, spacing: 10) {
-                field(.call, "Call", contest).frame(minWidth: 170)
-                field(.exchange1, contest.exchange1Title, contest)
-                    .frame(width: contest == .cqWpx ? 74 : 150)
-                field(.exchange2, contest.exchange2Title, contest).frame(width: 120)
+                field(.call, "Call").frame(minWidth: 170)
+                if contest.hasOneField {
+                    field(.exchange2, model.session.exchange2Title(model.settings), summary: model.exchangeSummary).frame(width: 300)
+                } else {
+                    field(.exchange1, contest.exchange1Title)
+                        .frame(width: contest.sendsReport || contest == .fieldDay ? 74 : 150)
+                    field(.exchange2, model.session.exchange2Title(model.settings)).frame(width: 120)
+                }
             }
             HStack(spacing: 6) {
                 ForEach(1...8, id: \.self) { number in
@@ -108,7 +126,7 @@ private struct EntryPanel: View {
             }
             .disabled(!model.isRunning)
             HStack(spacing: 10) {
-                RITBar(rit: model.rit, bandwidth: model.settings.bandwidth)
+                RITBar(rit: model.rit, bandwidth: model.settings.applied.bandwidth)
                     .onTapGesture { model.changeRIT(by: 0) }
                     .frame(width: 190, height: 18)
                 Text("RIT \(model.rit > 0 ? "+" : "")\(model.rit) Hz")
@@ -126,10 +144,15 @@ private struct EntryPanel: View {
 
     private var status: String { model.message.isEmpty ? model.stationInfo : model.message }
 
-    private func field(_ field: EntryField, _ title: String, _ contest: ContestKind) -> some View {
+    private func field(_ field: EntryField, _ title: String, summary: String = "") -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            EntryFieldView(field: field, contest: contest, label: title).frame(height: 32)
+            HStack {
+                Text(title).foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Text(summary).monospaced().help("The exchange as it will be logged")
+            }
+            .font(.caption).lineLimit(1)
+            EntryFieldView(field: field, label: title).frame(height: 32)
         }
     }
 }
@@ -195,14 +218,17 @@ private struct SidePanel: View {
                     row("Mode") {
                         Picker("Mode", selection: $model.settings.runMode) {
                             ForEach(RunMode.allCases, id: \.self) { mode in
-                                if mode != .competition || model.settings.contest == .cqWpx { Text(mode.name).tag(mode) }
+                                if mode != .competition || model.settings.contest.hasCompetition {
+                                    Text(mode.name(in: model.settings.contest)).tag(mode)
+                                }
                             }
                         }
                     }
                     row("My call") { capitals("Callsign", $model.settings.call) }
                     row("Exchange") {
-                        capitals("Exchange", $model.settings.exchange)
-                            .help("Your \(model.settings.contest.exchangeHelp)")
+                        capitals("Exchange", $model.exchange)
+                            .help("Your \(model.session.exchangeHelp(model.settings))")
+                            .disabled(model.settings.isHST)
                     }
                     row("Minutes") {
                         number(isCompetition ? $model.settings.competitionDuration : $model.settings.duration, 1...240, step: 5)
@@ -214,7 +240,9 @@ private struct SidePanel: View {
                     Grid(alignment: .leadingFirstTextBaseline, verticalSpacing: 7) {
                         row("Speed") { number($model.settings.wpm, RunnerSettings.speeds, step: 1, unit: "WPM") }
                         row("Pitch") { choice("Pitch", $model.settings.pitch, RunnerSettings.pitches) }
-                        row("Bandwidth") { choice("Bandwidth", $model.settings.bandwidth, RunnerSettings.bandwidths) }
+                        row("Bandwidth") {
+                            choice("Bandwidth", applied(\.bandwidth), RunnerSettings.bandwidths).disabled(model.settings.isHST)
+                        }
                         row("Sidetone") {
                             Slider(value: $model.settings.monitorLevel, in: -60...0) { Text("Sidetone") }.labelsHidden()
                         }
@@ -225,21 +253,21 @@ private struct SidePanel: View {
                 section("Band") {
                     Grid(alignment: .leading, horizontalSpacing: 14, verticalSpacing: 5) {
                         GridRow {
-                            condition("QRN", $model.settings.qrn, "Static crashes")
-                            condition("QRM", $model.settings.qrm, "Other stations on your frequency")
-                            condition("QSB", $model.settings.qsb, "Fading")
+                            condition("QRN", \.qrn, "Static crashes")
+                            condition("QRM", \.qrm, "Other stations on your frequency")
+                            condition("QSB", \.qsb, "Fading")
                         }
                         GridRow {
-                            condition("Flutter", $model.settings.flutter, "Auroral flutter on some callers")
-                            condition("LIDs", $model.settings.lids, "Callers who make mistakes")
+                            condition("Flutter", \.flutter, "Auroral flutter on some callers")
+                            condition("LIDs", \.lids, "Callers who make mistakes")
                         }
                     }
                     .disabled(isCompetition)
                     Grid(alignment: .leadingFirstTextBaseline) {
-                        row("Activity") { number($model.settings.activity, 1...9, step: 1) }
+                        row("Activity") { number(applied(\.activity), 1...9, step: 1) }
                             .help("How many stations answer a CQ, on average")
                     }
-                    .disabled(model.settings.runMode == .single)
+                    .disabled(model.settings.runMode == .single || model.settings.isHST)
                 }
 
                 section("Score") {
@@ -254,14 +282,19 @@ private struct SidePanel: View {
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
-    /// Only the WPX has a competition.
+    /// A competition fixes some of the settings; this shows what is being used.
+    private func applied<Value>(_ path: WritableKeyPath<RunnerSettings, Value>) -> Binding<Value> {
+        Binding { model.settings.applied[keyPath: path] } set: { model.settings[keyPath: path] = $0 }
+    }
+
+    /// Only the WPX and the HST have a competition.
     private var contest: Binding<ContestKind> {
         Binding {
             model.settings.contest
         } set: { new in
             var settings = model.settings
             settings.contest = new
-            if new != .cqWpx && settings.runMode == .competition { settings.runMode = .pileUp }
+            if !new.hasCompetition && settings.runMode == .competition { settings.runMode = .pileUp }
             model.settings = settings
             model.press(.wipe)
         }
@@ -301,10 +334,8 @@ private struct SidePanel: View {
         Picker(title, selection: value) { ForEach(choices, id: \.self) { Text("\($0) Hz").tag($0) } }
     }
 
-    private func condition(_ title: String, _ value: Binding<Bool>, _ help: String) -> some View {
-        // A competition has them all.
-        let isOn = Binding { value.wrappedValue || model.settings.runMode == .competition } set: { value.wrappedValue = $0 }
-        return Toggle(title, isOn: isOn).help(help)
+    private func condition(_ title: String, _ path: WritableKeyPath<RunnerSettings, Bool>, _ help: String) -> some View {
+        Toggle(title, isOn: applied(path)).help(help)
     }
 }
 
@@ -320,8 +351,10 @@ private struct ScoreGrid: View {
                 Text("Verified")
             }
             .font(.caption).foregroundStyle(.secondary)
-            line("Points", raw.points, verified.points)
-            line("Multipliers", raw.multipliers, verified.multipliers)
+            if model.logContest.hasMultipliers {
+                line("Points", raw.points, verified.points)
+                line("Multipliers", raw.multipliers, verified.multipliers)
+            }
             line("Score", raw.total, verified.total).fontWeight(.semibold)
         }
         .monospacedDigit()
@@ -361,18 +394,22 @@ struct ScoresView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
+        // The one just finished, or the one chosen.
+        let isHST = (model.latestScore?.contest ?? model.settings.contest) == .hst
+        let name = isHST ? "HST" : "WPX"
+        let scores = model.scores.filter { $0.isHST == isHST }
         VStack(alignment: .leading, spacing: 14) {
             if let score = model.latestScore {
                 Text("\(score.score.formatted()) points").font(.largeTitle).fontWeight(.semibold)
-                Text("\(score.contacts) contacts in \(score.minutes) min: \(score.points) correct, \(score.multipliers) prefixes.")
+                Text("\(score.contacts) \(score.contacts == 1 ? "contact" : "contacts") in \(score.minutes) min: \(score.correct ?? score.points) correct\(isHST ? "" : ", \(score.multipliers) prefixes").")
                     .foregroundStyle(.secondary)
             }
-            Text("Best WPX competition scores").font(.headline)
-            if model.scores.isEmpty {
-                Text("Finish a WPX Competition and its score will be kept here.").foregroundStyle(.secondary)
+            Text("Best \(name) competition scores").font(.headline)
+            if scores.isEmpty {
+                Text("Finish \(isHST ? "an HST" : "a WPX") Competition and its score will be kept here.").foregroundStyle(.secondary)
             } else {
                 Grid(alignment: .leading, horizontalSpacing: 20, verticalSpacing: 5) {
-                    ForEach(model.scores.prefix(10)) { score in
+                    ForEach(scores.prefix(10)) { score in
                         GridRow {
                             Text(score.score.formatted()).gridColumnAlignment(.trailing)
                             Text(score.call)

@@ -29,8 +29,9 @@ public final class AutomaticOperator {
             if let typed, let caller = callers.first(where: { $0.myCall == typed }) {
                 switch caller.op.state {
                 case .needEnd:
-                    return .copy(contest.kind.sendsSerial ? String(caller.rst) : caller.exchange1,
-                                 contest.kind.sendsSerial ? String(caller.nr) : caller.exchange2)
+                    let sent = caller.sentTruth
+                    if contest.kind.hasOneField { return .copy("", sent.exchange1 + " " + sent.exchange2) }
+                    return .copy(sent.exchange1, sent.format.second == .nothing ? "" : sent.exchange2)
                 case .needNr, .needCall, .needCallNr: return .repeatExchange
                 default: return .answer(typed)
                 }
@@ -58,7 +59,10 @@ public final class AutomaticOperator {
         case .repeatExchange:
             session.press(.callAndExchange)
         case .copy(let first, var second):
-            if random.chance(mistakes) { second = "1" + second.dropLast() }
+            if random.chance(mistakes) {
+                // A wrong section, or a wrong figure.
+                second = second.contains(" ") ? second.dropLast(3).trimmingCharacters(in: .whitespaces) + " KY" : "1" + second.dropLast()
+            }
             session.edit(.exchange1, first)
             session.edit(.exchange2, second)
             session.press(.enter)

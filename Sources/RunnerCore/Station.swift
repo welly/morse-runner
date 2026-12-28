@@ -20,9 +20,10 @@ class Station {
     var random: RandomSource { contest.random }
     var myCall = ""
     var hisCall = ""
-    var name = ""
     var exchange1 = ""
     var exchange2 = ""
+    /// What kind of exchange this station sends.
+    var format = ExchangeFormat(first: .report, second: .serial)
     var nr = 1
     var rst = 599
     var amplitude = 0.0
@@ -132,7 +133,7 @@ class Station {
     /// How many WPM faster this station sends 5NN, or nil when it doesn't.
     private func quickReportSteps(_ exchange: String) -> Int? {
         let settings = contest.settings
-        guard Self.startsWithReport(exchange), !contest.kind.sendsName, settings.faster5NN, !isSlowed,
+        guard Self.startsWithReport(exchange), format.first == .report, settings.faster5NN, !isSlowed,
               contest.mode != .competition else { return nil }
         guard self === contest.me || (100 * habit).truncatingRemainder(dividingBy: 1) < 0.8 else { return nil }
         let rate = 1.2 + 0.1 * floor(4 * (10000 * habit).truncatingRemainder(dividingBy: 1))
@@ -151,50 +152,94 @@ class Station {
 
     /// The exchange as sent: cut numbers, and a LID's mistakes.
     func exchangeText() -> String {
-        switch contest.kind {
-        case .cwt: return "\(exchange1)  \(exchange2)"
-        case .sst: return "\(exchange1) \(exchange2)"
-        case .cqWpx: break
-        }
         let isMe = self === contest.me
-        var digits = 3
-        if !isMe, contest.settings.serialNumbers != .start {
-            let range = contest.serialRange
-            digits = habit < 0.5 ? range.digits : String(range.low).count
-        }
+        let isHST = contest.settings.isHST
         func padded(_ number: Int, _ digits: Int) -> String {
             let text = String(number)
             return String(repeating: "0", count: max(0, digits - text.count)) + text
         }
-        var result = Array("\(rst)" + padded(nr, digits))
+        let first = format.first == .report ? String(rst) : exchange1
+        var text: String
+        switch (contest.kind, format.second) {
+        case (.cwt, _): text = "\(first)  \(exchange2)"
+        case (.arrl10, .serial): text = "\(first) \(nr)"
+        case (_, .serial):
+            var digits = 3
+            if !isMe, contest.settings.serialNumbers != .start {
+                let range = contest.serialRange
+                digits = habit < 0.5 ? range.digits : String(range.low).count
+            }
+            text = first + padded(nr, digits)
+        case (_, .checkAndSection): text = "\(nr)\(exchange1) \(myCall) \(exchange2)"
+        default: text = exchange2.isEmpty ? first : "\(first) \(exchange2)"
+        }
 
-        if sendsWrongNumber {
+        if sendsWrongNumber && format.second == .serial {
+            var result = Array(text)
             let wrong: ClosedRange<Character> = "2"..."7"
             if let i = result.indices.suffix(2).last(where: { wrong.contains(result[$0]) }) {
                 let digit = result[i].wholeNumberValue! + (random.chance(0.5) ? -1 : 1)
                 result[i] = Character(String(digit))
-                result += "EEEEE " + padded(nr, 3)
+                text = String(result) + "EEEEE " + padded(nr, 3)
             }
-            sendsWrongNumber = false
         }
+        sendsWrongNumber = false
 
-        var text = String(result)
         func replace(_ old: String, _ new: String) { text = text.replacingOccurrences(of: old, with: new) }
-        if !isMe && random.chance(0.05) { replace("599", "ENN") }
-        replace("599", "5NN")
-        replace("000", "TTT")
-        replace("00", "TT")
-        if random.chance(0.98) { replace("0", "T") }
-        if isMe {
-            replace("0", "T")
-            replace("9", "N")
-        } else if random.chance(0.4) {
-            replace("0", "O")
-        } else if random.chance(0.97) {
-            replace("0", "T")
+        if format.first == .report {
+            if !isMe && !isHST && random.chance(0.05) { replace("599", "ENN") }
+            replace("599", "5NN")
         }
-        if random.chance(0.97) { replace("9", "N") }
+        // Everything is sent in full in the HST.
+        guard !isHST else { return text }
+
+        switch format.second {
+        case .serial, .cqZone, .power:
+            replace("000", "TTT")
+            replace("00", "TT")
+            if format.second == .serial && random.chance(0.98) { replace("0", "T") }
+            if isMe {
+                replace("0", "T")
+                replace("9", "N")
+                if format.second == .cqZone { replace("1", "A") }
+            } else if format.second != .cqZone {
+                if random.chance(0.4) { replace("0", "O") } else if random.chance(0.97) { replace("0", "T") }
+            }
+            if format.second == .serial {
+                if random.chance(0.97) { replace("9", "N") }
+            } else if habit < 0.7 {
+                replace("0", "T")
+                replace("1", "A")
+                replace("9", "N")
+            }
+        case .prefecture, .city:
+            // As they do in Japan.
+            guard !isMe else { break }
+            if random.chance(0.4) {
+                replace("00", "TT")
+                replace("0", "O")
+            } else if random.chance(0.8) {
+                replace("0", "T")
+            }
+            if random.chance(0.1) { replace("9", "N") }
+        default: break
+        }
         return text
+    }
+
+    /// What should be in the log.
+    var sentTruth: Contact.Truth {
+        let first = switch format.first {
+        case .report: String(rst)
+        case .numberAndPrecedence: "\(nr)\(exchange1)"
+        case .name, .fieldDayClass: exchange1
+        }
+        let second = switch format.second {
+        case .serial: String(nr)
+        case .nothing: exchange2.isEmpty ? "DX" : exchange2
+        default: exchange2
+        }
+        return Contact.Truth(call: myCall, exchange1: first, exchange2: second, format: format)
     }
 
     var speedText: String { wpm < characterWPM ? "\(wpm)/\(characterWPM)" : "\(wpm)" }
@@ -306,7 +351,7 @@ final class DxStation: Station {
         normalWPM = wpm
         normalCharacterWPM = characterWPM
         contest.setExchange(of: self, from: entry)
-        rst = contest.settings.lids && random.chance(0.03) ? 559 + 10 * random.below(4) : 599
+        rst = contest.settings.lids && contest.kind.sendsReport && random.chance(0.03) ? 559 + 10 * random.below(4) : 599
         amplitude = 9000 + 18000 * (1 + random.uShaped())
         pitch = pascalRound(random.gaussian(mean: 0, limit: contest.mode == .single ? 50 : 300))
         // The end of the operator's message follows at once.

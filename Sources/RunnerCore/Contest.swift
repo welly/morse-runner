@@ -1,6 +1,6 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, you can obtain one at https://mozilla.org/MPL/2.0/.
-// Ported from Morse Runner Community Edition (github.com/w7sst/MorseRunner): Contest.pas, StnColl.pas, CqWpx.pas, CWOPS.pas, CWSST.pas.
+// Ported from Morse Runner Community Edition (github.com/w7sst/MorseRunner): Contest.pas, StnColl.pas, CqWpx.pas, CWOPS.pas, CWSST.pas, ArrlFd.pas, ArrlSS.pas.
 import Foundation
 
 /// What the contest needs to know from the operator's side.
@@ -23,13 +23,15 @@ final class Contest {
     private(set) var stations: [Station] = []
     weak var host: ContestHost?
 
-    var log = ContestLog()
+    var log: ContestLog
     /// Something to tell the operator.
     var notice: String?
     private(set) var isFinished = false
 
     private(set) var block = 0
     private let book: [StationEntry]
+    /// In the HST nobody calls twice.
+    private var used = Set<Int>()
     private let serials: SerialNumberGenerator
     let serialRange: SerialRange
 
@@ -52,10 +54,13 @@ final class Contest {
 
     init(settings: RunnerSettings, exchange: SentExchange, data: ContestData, random: RandomSource) throws {
         kind = settings.contest
-        mode = settings.runMode == .competition && kind != .cqWpx ? .pileUp : settings.runMode
+        let settings = settings.applied
+        self.settings = settings
+        mode = settings.runMode
+        log = ContestLog(hasMultipliers: kind.hasMultipliers)
         self.random = random
         self.data = data
-        book = try data.stations(for: kind)
+        book = try data.callers(for: kind, me: settings.call, random: random)
         keyer = Keyer(farnsworth: kind == .sst)
         switch settings.serialNumbers {
         case .start: serialRange = SerialRange(text: "1-176")!
@@ -63,8 +68,7 @@ final class Contest {
         case .end: serialRange = SerialRange(text: "500-5000")!
         case .custom: serialRange = settings.customSerials
         }
-        serials = SerialNumberGenerator(range: serialRange, usesLogs: [.middle, .end].contains(settings.serialNumbers))
-        self.settings = Self.effective(settings, mode: mode)
+        serials = SerialNumberGenerator(range: serialRange, usesLogs: (kind == .cqWpx || kind == .hst) && [.middle, .end].contains(settings.serialNumbers))
         filter = Self.filter(bandwidth: settings.bandwidth)
         modulator = Modulator(pitch: settings.pitch)
 
@@ -73,23 +77,9 @@ final class Contest {
         me.setSpeed(settings.wpm)
         me.exchange1 = exchange.first
         me.exchange2 = exchange.second
-        if kind.sendsSerial {
-            me.rst = exchange.rst
-            me.nr = exchange.serial ?? (settings.serialNumbers == .start ? 1 : serials.next(random))
-        }
-    }
-
-    /// A competition has everything switched on, and its own length.
-    private static func effective(_ settings: RunnerSettings, mode: RunMode) -> RunnerSettings {
-        guard mode == .competition else { return settings }
-        var settings = settings
-        settings.qrn = true
-        settings.qrm = true
-        settings.qsb = true
-        settings.flutter = true
-        settings.lids = true
-        settings.duration = settings.competitionDuration
-        return settings
+        me.format = kind.sent(by: settings.call, data.countries)
+        me.rst = exchange.rst
+        me.nr = exchange.serial ?? ([.middle, .end].contains(settings.serialNumbers) ? 1 + serials.next(random) / 10 * 10 : 1)
     }
 
     private static func filter(bandwidth: Int) -> BoxcarFilter {
@@ -99,16 +89,18 @@ final class Contest {
 
     /// Takes the settings that can change during a run.
     func update(_ new: RunnerSettings) {
-        if new.bandwidth != settings.bandwidth { filter = Self.filter(bandwidth: new.bandwidth) }
-        if new.pitch != settings.pitch { modulator = Modulator(pitch: new.pitch) }
         var new = new
         new.contest = settings.contest
+        new.runMode = mode
         new.call = settings.call
         new.duration = settings.duration
         new.competitionDuration = settings.competitionDuration
         new.serialNumbers = settings.serialNumbers
         new.customSerials = settings.customSerials
-        settings = Self.effective(new, mode: mode)
+        new = new.applied
+        if new.bandwidth != settings.bandwidth { filter = Self.filter(bandwidth: new.bandwidth) }
+        if new.pitch != settings.pitch { modulator = Modulator(pitch: new.pitch) }
+        settings = new
         me.setSpeed(settings.wpm)
     }
 
@@ -121,16 +113,35 @@ final class Contest {
     private var callers: [DxStation] { stations.compactMap { $0 as? DxStation } }
     var callerCount: Int { callers.lazy.filter { $0.op.state != .done }.count }
 
-    func pickStation() -> StationEntry { book[random.below(book.count)] }
+    func pickStation() -> StationEntry {
+        for _ in 0..<1000 {
+            let index = random.below(book.count)
+            if used.contains(index) { continue }
+            guard let entry = data.prepare(book[index], for: kind, me: settings.call, random: random) else { continue }
+            if settings.isHST { used.insert(index) }
+            return entry
+        }
+        return StationEntry(call: "P29SX", exchange1: "ALEX", exchange2: "1")
+    }
     var stationCount: Int { book.count }
 
     func setExchange(of station: DxStation, from entry: StationEntry) {
-        if kind.sendsSerial {
-            station.nr = settings.serialNumbers == .start ? station.op.serialNumber() : serials.next(random)
-        } else {
-            station.name = entry.exchange1
-            station.exchange1 = entry.exchange1
-            station.exchange2 = entry.exchange2
+        station.format = kind.received(from: station.myCall, by: settings.call, data.countries)
+        station.exchange1 = entry.exchange1
+        station.exchange2 = entry.exchange2
+        switch kind {
+        case .cqWpx, .hst: station.nr = settings.serialNumbers == .start ? station.op.serialNumber() : serials.next(random)
+        case .arrl10: station.nr = serials.next(random)
+        case .cqWw:
+            // Somebody always sends zone 5 as T5.
+            if entry.exchange2.count == 1, random.chance(0.05) { station.exchange2 = "0" + entry.exchange2 }
+        case .sweepstakes:
+            station.nr = serials.next(random)
+            let pick = random.unit()
+            let precedence = pick < 0.43 ? "A" : pick < 0.62 ? "B" : pick < 0.90 ? "U" : ["Q", "M", "S"][random.below(3)]
+            station.exchange1 = " " + precedence
+            station.exchange2 = "\(entry.exchange1) \(entry.exchange2)"
+        default: break
         }
     }
 
@@ -184,7 +195,7 @@ final class Contest {
         }
 
         // Stations that heard me may call.
-        if mode != .single, !timeIsUp,
+        if mode != .single, !settings.isHST, !timeIsUp,
            sent.contains(.cq) || (!log.contacts.isEmpty && (sent.contains(.tu) || sent.contains(.myCall))) {
             var waiting = callerCount
             // The one just worked is about to go.
@@ -221,7 +232,19 @@ final class Contest {
 
     private func text(for message: Message, from station: Station) -> String {
         switch kind {
-        case .cqWpx: break
+        case .fieldDay:
+            switch message {
+            case .cq: return "CQ FD <my>"
+            case .longCQ: return "CQ CQ FD <my> <my> FD"
+            case .nrQuestion where station !== me: return ["NR?", "NR?", "SECT?", "CLASS?", "CL?"][Int(station.habit * 5)]
+            default: break
+            }
+        case .sweepstakes:
+            switch message {
+            case .cq: return "CQ SS <my>"
+            case .longCQ: return "CQ CQ SS <my> <my> SS"
+            default: break
+            }
         case .cwt:
             switch message {
             case .cq: return "CQ CWT <my>"
@@ -240,6 +263,7 @@ final class Contest {
             case .rNr2: return sstPreamble(for: station) + "<#> <#>"
             default: break
             }
+        default: break
         }
 
         switch message {
@@ -247,7 +271,7 @@ final class Contest {
         case .cq: return "CQ <my> TEST"
         case .nr: return "<#>"
         case .tu:
-            let identifies = mode != .single && settings.stationIDRate > 0 && contactsSinceID >= settings.stationIDRate - 1
+            let identifies = mode != .single && !settings.isHST && settings.stationIDRate > 0 && contactsSinceID >= settings.stationIDRate - 1
             return identifies ? "TU <my>" : "TU"
         case .myCall: return "<my>"
         case .hisCall: return "<his>"
@@ -290,36 +314,38 @@ final class Contest {
     func save(call: String, exchange1: String, exchange2: String) {
         settlePending()
         var first = exchange1, second = exchange2
-        if kind.sendsSerial {
-            first = String(Int(first) ?? 0)
-            second = String(Int(second) ?? 0)
+        let format = kind.received(from: call, by: settings.call, data.countries)
+        if format.first == .report { first = String(Int(first) ?? 0) }
+        switch format.second {
+        case .serial: second = String(ExchangeFormat.figures(second))
+        case .nothing where second.isEmpty: second = "DX"
+        default: break
         }
+        let value = kind.value(call: call, exchange2: second, me: settings.call, mySecond: me.exchange2, data.countries)
         var contact = Contact(id: log.contacts.count + 1, time: seconds, call: call,
                               exchange1: first.isEmpty ? "?" : first, exchange2: second.isEmpty ? "?" : second,
-                              multiplier: multiplier(call: call, exchange2: second), isDupe: log.contains(call))
+                              points: value.points, multipliers: value.multipliers, isDupe: log.contains(call))
         contact.speed = callers.last { $0.op.match(call) != .no }?.speedText ?? ""
         log.contacts.append(contact)
         checkLastContact()
-        if kind.sendsSerial { me.nr += 1 }
+        if [.serial, .checkAndSection].contains(me.format.second) { me.nr += 1 }
         contactsSinceID += 1
     }
 
-    private func multiplier(call: String, exchange2: String) -> String {
-        switch kind {
-        case .cqWpx: Callsign.wpxPrefix(call)
-        case .cwt: call
-        case .sst: exchange2 == "DX" ? data.countries.country(of: call)?.name ?? exchange2 : exchange2
-        }
+    /// What the call history has for a Sweepstakes station. One time in ten, each half is wrong.
+    func checkAndSection(for call: String) -> String? {
+        guard kind == .sweepstakes, let entry = data.entry(for: call, in: kind), var check = Int(entry.exchange1) else { return nil }
+        var section = entry.exchange2
+        if random.chance(0.1) { check = (check + (random.chance(0.5) ? 1 : 99)) % 100 }
+        if random.chance(0.1) { section = Section.neighbour(of: section, random) }
+        return String(format: "%02d ", check) + section
     }
 
     /// When a caller has what they need, the last contact can be compared with what they sent.
     private func checkLastContact() {
         guard let last = log.contacts.last else { return }
         for caller in callers.reversed() where caller.op.state == .done && caller.op.match(last.call) != .no {
-            log.contacts[log.contacts.count - 1].truth = Contact.Truth(
-                call: caller.myCall,
-                exchange1: kind.sendsSerial ? String(caller.rst) : caller.exchange1,
-                exchange2: kind.sendsSerial ? String(caller.nr) : caller.exchange2)
+            log.contacts[log.contacts.count - 1].truth = caller.sentTruth
             log.contacts[log.contacts.count - 1].isPending = false
             remove(caller)
             me.hisCall = ""
@@ -345,8 +371,20 @@ final class Contest {
             let isNorthAmerican = ["United States of America", "Canada"].contains(country?.name)
             let note = entry.note.isEmpty || (!isMember && isNorthAmerican) ? place : entry.note
             return note.isEmpty ? "" : "\(call) - \(note)"
-        case .sst:
-            // Their state or province is the exchange.
+        case .cqWw, .arrlDx, .arrl10, .fieldDay:
+            guard let entry = data.entry(for: call, in: kind) else { return "" }
+            let showsPlace = switch kind {
+            case .arrlDx: me.format.second == .state
+            case .arrl10: entry.note.isEmpty
+            case .fieldDay: entry.exchange2 == "DX"
+            default: true
+            }
+            return ([call, entry.note] + (showsPlace ? [place] : [])).filter { !$0.isEmpty }.joined(separator: " - ")
+        case .iaru:
+            let note = data.entry(for: call, in: kind)?.note ?? ""
+            return note.isEmpty && place.isEmpty ? "" : [call, note, place].filter { !$0.isEmpty }.joined(separator: " - ")
+        case .sst, .naqp, .sweepstakes, .allJa, .acag, .hst:
+            // It would give away the exchange, or there is nothing to say.
             return ""
         }
     }
@@ -395,6 +433,12 @@ final class Contest {
             // No CQ needed: somebody is always about to call.
             me.messages = [.cq]
             addCaller().process(.meFinished)
+        } else if settings.isHST, !timeIsUp {
+            // In the HST there are always as many callers.
+            while callerCount < settings.activity {
+                me.messages = [.cq]
+                addCaller().process(.meFinished)
+            }
         }
         if timeIsUp && !isWaitingForLastContact() { isFinished = true }
         return result

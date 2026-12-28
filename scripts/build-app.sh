@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 APP="build/Morse Runner.app"
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.2.0}"
 
 # Universal builds need Xcode's build system; with only the Command Line Tools, build for this Mac.
 if [[ "$(xcode-select -p)" == *CommandLineTools* ]]; then

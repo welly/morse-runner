@@ -4,16 +4,21 @@ import AppKit
 import Observation
 import RunnerCore
 
-/// A finished WPX competition.
+/// A finished competition, in the WPX or the HST.
 struct ScoreRecord: Codable, Identifiable, Equatable {
     var id = UUID()
+    /// The first version kept only the WPX.
+    var contest: ContestKind?
     let date: Date
     let call: String
     let minutes: Int
     let contacts: Int
     let points: Int
     let multipliers: Int
-    var score: Int { points * multipliers }
+    /// Contacts without a mistake.
+    var correct: Int?
+    var isHST: Bool { contest == .hst }
+    var score: Int { isHST ? points : points * multipliers }
 }
 
 @MainActor @Observable
@@ -36,6 +41,7 @@ final class AppModel {
     private(set) var log = ContestLog()
     private(set) var duration = 30
     private(set) var stationInfo = ""
+    private(set) var exchangeSummary = ""
     private(set) var message = ""
     private(set) var messageIsError = false
 
@@ -90,13 +96,22 @@ final class AppModel {
 
     // MARK: Running
 
+    /// The contest of the contacts in the log; or, when it is empty, the one chosen.
+    var logContest: ContestKind { log.contacts.isEmpty ? settings.contest : shownContest }
+
+    /// What will be sent in this contest. Changing it back to the usual exchange lets it follow the callsign again.
+    var exchange: String {
+        get { session.exchange(settings) }
+        set { settings.exchange = newValue == session.defaultExchange(settings) ? nil : newValue }
+    }
+
     func toggleRun() { isRunning ? stop() : start() }
 
     func start() {
         // Finish typing in the settings first.
         fields[.call]?.window?.makeFirstResponder(nil)
         settings.call = settings.call.trimmingCharacters(in: .whitespaces)
-        if settings.runMode == .competition && settings.contest != .cqWpx { settings.runMode = .pileUp }
+        if settings.runMode == .competition && !settings.contest.hasCompetition { settings.runMode = .pileUp }
         do {
             try session.start(settings, recordingTo: settings.recordAudio ? newRecording() : nil)
         } catch {
@@ -153,6 +168,7 @@ final class AppModel {
         set(\.log, new.log)
         set(\.duration, new.duration)
         set(\.stationInfo, new.stationInfo)
+        set(\.exchangeSummary, new.exchangeSummary)
         set(\.message, new.message)
         set(\.messageIsError, new.messageIsError)
         if new.entryRevision != entryRevision {
@@ -170,9 +186,10 @@ final class AppModel {
     }
 
     private func record(_ result: Snapshot) {
-        let score = ScoreRecord(date: Date(), call: settings.call, minutes: result.duration,
+        let score = ScoreRecord(contest: result.contest, date: Date(), call: settings.call, minutes: result.duration,
                                 contacts: result.log.contacts.count, points: result.log.verified.points,
-                                multipliers: result.log.verified.multipliers)
+                                multipliers: result.log.verified.multipliers,
+                                correct: result.log.contacts.lazy.filter(\.isGood).count)
         if score.contacts > 0 { scores.append(score) }
         scores.sort { $0.score > $1.score }
         if let data = try? JSONEncoder().encode(scores) { UserDefaults.standard.set(data, forKey: Self.scoresKey) }
@@ -184,7 +201,11 @@ final class AppModel {
 
     func register(_ view: NSTextField, for field: EntryField) { fields[field] = view }
 
-    func edited(_ field: EntryField, _ text: String) { session.edit(field, text) }
+    func edited(_ field: EntryField, _ text: String) {
+        session.edit(field, text)
+        let summary = session.snapshot.exchangeSummary
+        if summary != exchangeSummary { exchangeSummary = summary }
+    }
 
     /// Where the cursor is, if it is in one of the entry fields.
     private var focusedField: EntryField? {
@@ -209,8 +230,11 @@ final class AppModel {
         case .call:
             let unknown = text.range(of: "?")
             editor.selectedRange = unknown.location == NSNotFound ? NSRange(location: text.length, length: 0) : unknown
-        case .exchange1 where shownContest == .cqWpx && text.length == 3:
+        case .exchange1 where settings.contest.sendsReport && text.length == 3:
             editor.selectedRange = NSRange(location: 1, length: 1)
+        case .exchange2 where settings.contest.hasOneField:
+            // It is added to, not typed over.
+            editor.selectedRange = NSRange(location: text.length, length: 0)
         default:
             editor.selectedRange = NSRange(location: 0, length: text.length)
         }
@@ -286,7 +310,11 @@ final class AppModel {
             if modifiers.contains(.option) { changeBandwidth(by: direction) } else { changeRIT(by: direction) }
             return true
         case 13 where isModified: press(.wipe); return true // W
-        case 49 where focus != nil: press(.space); return true
+        case 49 where focus != nil:
+            // The parts of a Sweepstakes exchange have spaces between them.
+            if focus == .exchange2 && settings.contest.hasOneField { return false }
+            press(.space)
+            return true
         default: break
         }
 

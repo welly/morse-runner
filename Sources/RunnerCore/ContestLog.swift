@@ -13,7 +13,8 @@ public struct Contact: Identifiable, Equatable, Sendable {
     public let exchange1: String
     /// Serial number, state, or member number.
     public let exchange2: String
-    let multiplier: String
+    public let points: Int
+    let multipliers: [String]
     public let isDupe: Bool
     public internal(set) var speed = ""
 
@@ -21,6 +22,7 @@ public struct Contact: Identifiable, Equatable, Sendable {
         let call: String
         let exchange1: String
         let exchange2: String
+        let format: ExchangeFormat
     }
     /// What was sent, once the other station has this contact in their log too.
     var truth: Truth?
@@ -31,7 +33,7 @@ public struct Contact: Identifiable, Equatable, Sendable {
     public var isNotInLog: Bool { truth == nil && !isPending }
     public var callIsWrong: Bool { truth.map { $0.call != call } ?? false }
     public var exchange1IsWrong: Bool { truth.map { $0.exchange1 != exchange1 } ?? false }
-    public var exchange2IsWrong: Bool { truth.map { $0.exchange2 != exchange2 } ?? false }
+    public var exchange2IsWrong: Bool { truth.map { !$0.format.sameSecond($0.exchange2, exchange2) } ?? false }
 
     public var isGood: Bool {
         truth != nil && !isDupe && !callIsWrong && !exchange1IsWrong && !exchange2IsWrong
@@ -43,23 +45,32 @@ public struct Contact: Identifiable, Equatable, Sendable {
         var parts: [String] = []
         if isDupe { parts.append("DUP") }
         if callIsWrong { parts.append(truth.call) }
-        if exchange1IsWrong { parts.append(truth.exchange1) }
-        if exchange2IsWrong { parts.append(truth.exchange2) }
+        if exchange1IsWrong { parts.append(Self.differences(truth.exchange1, exchange1)) }
+        if exchange2IsWrong { parts.append(Self.differences(truth.exchange2, exchange2)) }
         return parts.joined(separator: " ")
+    }
+
+    /// Only the part that is wrong, where a field has several.
+    private static func differences(_ sent: String, _ logged: String) -> String {
+        let sentParts = sent.split(separator: " "), loggedParts = logged.split(separator: " ")
+        guard sentParts.count == loggedParts.count else { return sent }
+        return zip(sentParts, loggedParts).filter { $0 != $1 }.map { String($0.0) }.joined(separator: " ")
     }
 }
 
 public struct Score: Equatable, Sendable {
     public var points = 0
     public var multipliers = 0
-    public var total: Int { points * multipliers }
+    var hasMultipliers = true
+    public var total: Int { hasMultipliers ? points * multipliers : points }
 
     init() {}
-    init(_ contacts: some Sequence<Contact>) {
+    init(_ contacts: some Sequence<Contact>, hasMultipliers: Bool) {
+        self.hasMultipliers = hasMultipliers
         var seen = Set<String>()
         for contact in contacts {
-            points += 1
-            if !contact.multiplier.isEmpty { seen.insert(contact.multiplier) }
+            points += contact.points
+            seen.formUnion(contact.multipliers)
         }
         multipliers = seen.count
     }
@@ -69,8 +80,8 @@ public struct Score: Equatable, Sendable {
 public struct ContestLog: Equatable, Sendable {
     public internal(set) var contacts: [Contact] = [] {
         didSet {
-            raw = Score(contacts)
-            verified = Score(contacts.lazy.filter(\.isGood))
+            raw = Score(contacts, hasMultipliers: hasMultipliers)
+            verified = Score(contacts.lazy.filter(\.isGood), hasMultipliers: hasMultipliers)
         }
     }
     /// As logged.
@@ -78,7 +89,9 @@ public struct ContestLog: Equatable, Sendable {
     /// Without mistakes.
     public private(set) var verified = Score()
 
-    public init() {}
+    private let hasMultipliers: Bool
+
+    public init(hasMultipliers: Bool = true) { self.hasMultipliers = hasMultipliers }
 
     func contains(_ call: String) -> Bool { contacts.contains { $0.call == call && $0.isGood } }
 

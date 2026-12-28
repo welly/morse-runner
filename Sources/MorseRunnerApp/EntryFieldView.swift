@@ -3,11 +3,10 @@
 import RunnerCore
 import SwiftUI
 
-/// One of the three fields a contact is typed into. AppKit's, because the simulator moves the cursor
+/// One of the fields a contact is typed into. AppKit's, because the simulator moves the cursor
 /// and chooses what is selected, as the original does.
 struct EntryFieldView: NSViewRepresentable {
     let field: EntryField
-    let contest: ContestKind
     let label: String
     @Environment(AppModel.self) private var model
 
@@ -40,12 +39,13 @@ struct EntryFieldView: NSViewRepresentable {
         func controlTextDidChange(_ notification: Notification) {
             guard let view = notification.object as? NSTextField else { return }
             let text = view.stringValue
-            let tidy = Session.filtered(text, for: parent.field, in: parent.contest)
+            let session = parent.model.session
+            let tidy = session.filtered(text, for: parent.field)
             if tidy != text {
                 let caret = view.currentEditor()?.selectedRange.location ?? 0
                 let before = (text as NSString).substring(to: min(caret, (text as NSString).length))
                 view.stringValue = tidy
-                let position = min(Session.filtered(before, for: parent.field, in: parent.contest).count, tidy.count)
+                let position = min(session.filtered(before, for: parent.field).count, tidy.count)
                 view.currentEditor()?.selectedRange = NSRange(location: position, length: 0)
             }
             parent.model.edited(parent.field, tidy)

@@ -130,5 +130,12 @@ struct Keyer {
         return result
     }
 
+    /// How long a word is, in units. The HST scores calls by it.
+    static func length(_ text: String) -> Int {
+        text.reduce(-3) { total, character in
+            (table[character] ?? "").reduce(total + 2) { $0 + ($1 == "." ? 2 : 4) }
+        }
+    }
+
     static func canSend(_ text: String) -> Bool { text.allSatisfy { $0 == " " || table[$0] != nil } }
 }

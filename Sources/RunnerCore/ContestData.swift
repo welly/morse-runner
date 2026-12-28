@@ -1,11 +1,12 @@
 // This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.
 // If a copy of the MPL was not distributed with this file, you can obtain one at https://mozilla.org/MPL/2.0/.
-// Ported from Morse Runner Community Edition (github.com/w7sst/MorseRunner): CallLst.pas, CWOPS.pas, CWSST.pas, CqWpx.pas, SerNRGen.pas.
+// Ported from Morse Runner Community Edition (github.com/w7sst/MorseRunner): CallLst.pas, CWOPS.pas, CWSST.pas, CqWpx.pas, SerNRGen.pas,
+// CqWW.pas, ArrlDx.pas, ArrlFd.pas, ArrlSS.pas, NaQp.pas, IaruHf.pas, ALLJA.pas, ACAG.pas, Arrl10m.Reader.pas.
 import Foundation
 
 /// Somebody who might call, and what they send.
-struct StationEntry {
-    let call: String
+struct StationEntry: Equatable {
+    var call: String
     var exchange1 = ""
     var exchange2 = ""
     /// Where they are, or something else about them.
@@ -36,28 +37,100 @@ public final class ContestData {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// Everybody in a contest's list. In some, not all of them call: see `callers`.
     func stations(for contest: ContestKind) throws -> [StationEntry] {
         if let list = lists[contest] { return list }
-        let file: String
+        let file = Self.file(for: contest)
         let list: [StationEntry]
         switch contest {
-        case .cqWpx:
-            file = "MASTER.DTA"
+        case .cqWpx, .hst:
             guard let data = try? Data(contentsOf: folder.appendingPathComponent(file)) else { throw Problem.missing(file) }
             list = Self.masterCalls(data).map { StationEntry(call: $0) }
-        case .cwt:
-            file = "CWOPS.LIST"
-            list = Self.callHistory(try read(file))
-        case .sst:
-            file = "K1USNSST.txt"
-            list = Self.callHistory(try read(file))
+        case .cwt, .sst: list = Self.callHistory(try read(file))
+        case .arrl10: list = Self.tenMetreScores(try read(file), corrections: try read("Arrl10m-corrections.txt"))
+        default: list = Self.callHistory(try read(file), for: contest)
         }
         guard !list.isEmpty else { throw Problem.empty(file) }
         lists[contest] = list
-        if contest != .cqWpx {
+        if contest != .cqWpx && contest != .hst {
             indexes[contest] = Dictionary(list.enumerated().map { ($1.call, $0) }, uniquingKeysWith: { first, _ in first })
         }
         return list
+    }
+
+    private static func file(for contest: ContestKind) -> String {
+        switch contest {
+        case .cqWpx, .hst: "MASTER.DTA"
+        case .cwt: "CWOPS.LIST"
+        case .sst: "K1USNSST.txt"
+        case .cqWw: "CQWWCW.txt"
+        case .arrlDx: "ARRLDXCW_USDX.txt"
+        case .arrl10: "arrl-10-2025.tsv"
+        case .fieldDay: "FDGOTA.txt"
+        case .sweepstakes: "SSCW.txt"
+        case .naqp: "NAQPCW.txt"
+        case .iaru: "IARU_HF.txt"
+        case .allJa: "JARL_ALLJA.TXT"
+        case .acag: "JARL_ACAG.TXT"
+        }
+    }
+
+    /// Who may call in one run.
+    func callers(for contest: ContestKind, me: String, random: RandomSource) throws -> [StationEntry] {
+        let list = try stations(for: contest)
+        let result: [StationEntry]
+        switch contest {
+        case .arrlDx:
+            // The USA and Canada send their state (the first field here), and the rest their power (the second).
+            let isLocal = countries.country(of: me)?.isUSAOrCanada ?? false
+            result = list.filter { !(isLocal ? $0.exchange2 : $0.exchange1).isEmpty }.map {
+                StationEntry(call: $0.call, exchange2: isLocal ? $0.exchange2 : $0.exchange1, note: $0.note)
+            }
+        case .fieldDay: result = Self.fieldDayStations(list, random)
+        case .sweepstakes:
+            // Those whose year isn't known.
+            result = list.map { entry in
+                guard entry.exchange1.isEmpty else { return entry }
+                var entry = entry
+                entry.exchange1 = String(format: "%02d", random.below(100))
+                return entry
+            }
+        default: result = list
+        }
+        guard !result.isEmpty else { throw Problem.empty(Self.file(for: contest)) }
+        return result
+    }
+
+    /// Somebody about to call, with what they send made complete; or nil if they can't take part. Finding a country
+    /// is slow, so this waits until they are chosen.
+    func prepare(_ entry: StationEntry, for contest: ContestKind, me: String, random: RandomSource) -> StationEntry? {
+        var entry = entry
+        switch contest {
+        case .arrlDx, .iaru:
+            if countries.country(of: entry.call) == nil { return nil }
+        case .naqp:
+            guard let country = countries.country(of: entry.call) else { return nil }
+            if country.isNorthAmerican {
+                if entry.exchange2.isEmpty {
+                    guard let prefix = country.prefix else { return nil }
+                    entry.exchange2 = prefix
+                }
+            } else if !(countries.country(of: me)?.isNorthAmerican ?? false) {
+                // The rest of the world works only North America.
+                return nil
+            }
+        case .arrl10:
+            guard let country = countries.country(of: entry.call) else { return nil }
+            if !entry.call.contains("/"), entry.call.count <= 9, random.chance(0.005) {
+                return StationEntry(call: entry.call + "/MM", exchange2: String(1 + random.below(3)))
+            }
+            if entry.call == "4U1WB" { entry.exchange2 = "DC" }
+            if country.name == "Alaska" { entry.exchange2 = "AK" }
+            if country.name == "Hawaii" { entry.exchange2 = "HI" }
+            if country.sendsStateOnTenMetres && entry.exchange2.isEmpty { return nil }
+        default: break
+        }
+        return entry
     }
 
     func entry(for call: String, in contest: ContestKind) -> StationEntry? {
@@ -78,6 +151,106 @@ public final class ContestData {
             if !call.hasPrefix("VER2"), Callsign.isValid(call), Keyer.canSend(call) { seen.insert(call) }
         }
         return seen.sorted()
+    }
+
+    /// The rows of a file with named columns, as N1MM's call history files have.
+    private static func rows(_ text: String, separator: Character = ",", columns: [String] = [],
+                             _ make: (_ field: (String) -> String) -> StationEntry?) -> [StationEntry] {
+        func numbered(_ names: [String]) -> [String: Int] {
+            Dictionary(names.enumerated().map { ($1.trimmingCharacters(in: .whitespaces).lowercased(), $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        var columns = numbered(columns)
+        var seen = Set<String>()
+        var result: [StationEntry] = []
+        for line in text.split(whereSeparator: \.isNewline) where !line.hasPrefix("#") {
+            let fields = line.split(separator: separator, omittingEmptySubsequences: false).map(String.init)
+            if fields[0].hasPrefix("!!Order!!") { columns = numbered(Array(fields.dropFirst())); continue }
+            if fields[0] == "cabrillo_id" { columns = numbered(fields); continue }
+            let entry = make { name in
+                guard let index = columns[name], index < fields.count else { return "" }
+                return fields[index].trimmingCharacters(in: .whitespaces)
+            }
+            guard var entry else { continue }
+            entry.call = entry.call.uppercased()
+            entry.exchange1 = entry.exchange1.uppercased()
+            entry.exchange2 = entry.exchange2.uppercased()
+            guard Callsign.isValid(entry.call), entry.call.count <= 12, Keyer.canSend(entry.call + entry.exchange1 + entry.exchange2),
+                  seen.insert(entry.call).inserted else { continue }
+            result.append(entry)
+        }
+        return result
+    }
+
+    private static func callHistory(_ text: String, for contest: ContestKind) -> [StationEntry] {
+        rows(text, columns: contest == .allJa || contest == .acag ? ["call", "exch1", "usertext"] : []) { field in
+            var entry = StationEntry(call: field("call"), note: field("usertext"))
+            switch contest {
+            case .cqWw:
+                entry.exchange2 = field("cqzone")
+                guard Int(entry.exchange2) != nil else { return nil }
+            case .arrlDx:
+                (entry.exchange1, entry.exchange2) = (field("state"), field("power"))
+                guard entry.exchange1.count <= 6, entry.exchange2.count <= 4 else { return nil }
+            case .fieldDay:
+                (entry.exchange1, entry.exchange2) = (field("exch1"), field("sect"))
+                guard Int(entry.exchange1.dropLast()) != nil, entry.exchange1.count <= 3, (2...3).contains(entry.exchange2.count) else { return nil }
+            case .sweepstakes:
+                entry.exchange2 = field("sect")
+                guard Section.set.contains(entry.exchange2.uppercased()) else { return nil }
+                if let check = Int(field("ck")), (0...99).contains(check) { entry.exchange1 = String(format: "%02d", check) }
+            case .naqp:
+                (entry.exchange1, entry.exchange2) = (field("name"), field("state"))
+                guard (2...10).contains(entry.exchange1.count), entry.exchange1.uppercased().allSatisfy(\.isASCIILetter),
+                      entry.exchange2.count <= 6 else { return nil }
+            case .iaru:
+                entry.exchange2 = field("sect")
+                guard !entry.exchange2.isEmpty else { return nil }
+            case .allJa, .acag:
+                entry.exchange2 = field("exch1")
+                guard entry.exchange2.uppercased().range(of: "^[0-9]+[LMHP]$", options: .regularExpression) != nil else { return nil }
+            case .cqWpx, .hst, .cwt, .sst, .arrl10: return nil
+            }
+            return entry
+        }
+    }
+
+    /// The ARRL's table of scores gives sections, but states are sent.
+    private static func tenMetreScores(_ text: String, corrections: String) -> [StationEntry] {
+        let states = Dictionary(rows(corrections) { StationEntry(call: $0("call"), exchange2: $0("state")) }.map { ($0.call, $0.exchange2) },
+                                uniquingKeysWith: { $1 })
+        var mdcCount = 0
+        return rows(text, separator: "\t") { field in
+            let call = field("call").uppercased(), section = field("section").uppercased()
+            let state = ["MDC", "NL", "TER"].contains(section) ? states[call] : nil
+            return StationEntry(call: call, exchange2: state ?? Section.state(section, call: call, mdcCount: &mdcCount), note: field("club"))
+        }
+    }
+
+    /// Since 2020 many club members have been on from home as well. One station is taken from each club, the one with
+    /// the most transmitters, and a quarter of those at home.
+    private static func fieldDayStations(_ list: [StationEntry], _ random: RandomSource) -> [StationEntry] {
+        func transmitters(_ entry: StationEntry) -> Int { Int(entry.exchange1.dropLast()) ?? 0 }
+        var result: [StationEntry] = []
+        var clubs: [String: StationEntry] = [:]
+        var members: [String: [StationEntry]] = [:]
+        for entry in list {
+            if "BDE".contains(entry.exchange1.last!) {
+                if !entry.note.isEmpty { members[entry.note, default: []].append(entry) }
+                else if random.chance(0.25) { result.append(entry) }
+            } else if entry.note.isEmpty {
+                result.append(entry)
+            } else if transmitters(entry) > clubs[entry.note].map(transmitters) ?? -1 {
+                clubs[entry.note] = entry
+            }
+        }
+        result += clubs.values
+        for club in members.keys.sorted() where clubs[club] == nil {
+            let most = members[club]!.map(transmitters).max()!
+            let choices = members[club]!.filter { transmitters($0) == most }
+            let choice = choices[random.below(choices.count)]
+            if choice.exchange1.hasSuffix("B") || random.chance(0.25) { result.append(choice) }
+        }
+        return result.sorted { $0.call < $1.call }
     }
 
     /// N1MM's call history files: Call, Name, Exchange, Notes.

@@ -66,6 +66,11 @@ public final class CountryList {
     public struct Country: Equatable, Sendable {
         public let name: String
         public let continent: String
+        /// The first, where a country has several.
+        let ituZone: Int?
+        let cqZone: Int?
+        /// The usual prefix, where there is only one.
+        let prefix: String?
     }
 
     private struct Rule {
@@ -74,19 +79,35 @@ public final class CountryList {
     }
     /// Later lines win, so they are kept in reverse.
     private let rules: [Rule]
+    /// The rules are slow to try, and the same calls come up again and again.
+    private var known: [String: Country?] = [:]
+    private let lock = NSLock()
 
     init(text: String) {
         rules = text.split(whereSeparator: \.isNewline).compactMap { line in
             let fields = line.split(separator: ";", omittingEmptySubsequences: false).map(String.init)
             guard !line.hasPrefix("#"), fields.count == 7, !fields[1].hasPrefix("!ignore"),
                   let expression = try? NSRegularExpression(pattern: "^(\(fields[1]))") else { return nil }
-            return Rule(expression: expression, country: Country(name: fields[2], continent: fields[3]))
+            func zone(_ text: String) -> Int? { Int(text.prefix(while: \.isASCIIDigit)) }
+            let isPlain = fields[1].allSatisfy { $0.isASCIILetter || $0.isASCIIDigit }
+            return Rule(expression: expression, country: Country(
+                name: fields[2], continent: fields[3], ituZone: zone(fields[4]), cqZone: zone(fields[5]),
+                prefix: isPlain ? fields[1] : nil))
         }.reversed()
     }
 
     public var count: Int { rules.count }
 
     public func country(of call: String) -> Country? {
+        lock.lock()
+        defer { lock.unlock() }
+        if let country = known[call] { return country }
+        let country = lookUp(call)
+        known[call] = .some(country)
+        return country
+    }
+
+    private func lookUp(_ call: String) -> Country? {
         var prefix = Callsign.locationPart(call).part
         // KG4 with two letters is Guantanamo Bay; with one or three, the USA.
         if prefix.hasPrefix("KG4"), !prefix.hasPrefix("KG44"), [4, 6].contains(prefix.count) { prefix = "K" }
